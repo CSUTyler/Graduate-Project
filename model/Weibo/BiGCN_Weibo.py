@@ -1,10 +1,12 @@
 import sys,os
+import argparse
 sys.path.append(os.getcwd())
 from Process.process import *
 import torch as th
 from torch_scatter import scatter_mean
 import torch.nn.functional as F
 import numpy as np
+import pandas as pd
 from tools.earlystopping2class import EarlyStopping
 from torch_geometric.data import DataLoader
 from tqdm import tqdm
@@ -12,6 +14,46 @@ from Process.rand5fold import *
 from tools.evaluate import *
 from torch_geometric.nn import GCNConv
 import copy
+
+
+def load_weibo_labels():
+    label_path = os.path.join(cwd, "data", "Weibo", "weibo_id_label.txt")
+    label_map = {}
+    with open(label_path, "r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                label_map[str(parts[0])] = int(parts[1])
+    return label_map
+
+
+def sample_ids_by_label(eids, label_map, subset_ratio=1.0, subset_size=0, seed=42):
+    eids = [str(eid) for eid in eids]
+    if subset_ratio >= 1.0 and subset_size <= 0:
+        return eids
+
+    rng = np.random.default_rng(seed)
+    by_label = {}
+    for eid in eids:
+        label = label_map.get(eid)
+        if label is None:
+            continue
+        by_label.setdefault(label, []).append(eid)
+
+    selected = []
+    total_size = len(eids)
+    for label, group in by_label.items():
+        group = list(group)
+        rng.shuffle(group)
+        if subset_size > 0:
+            target = max(1, int(round(len(group) / total_size * subset_size)))
+        else:
+            target = max(1, int(round(len(group) * subset_ratio)))
+        target = min(target, len(group))
+        selected.extend(group[:target])
+
+    rng.shuffle(selected)
+    return selected
 
 class TDrumorGCN(th.nn.Module):
     def __init__(self,in_feats,hid_feats,out_feats):
@@ -80,15 +122,70 @@ class Net(th.nn.Module):
         self.BUrumorGCN = BUrumorGCN(in_feats, hid_feats, out_feats)
         self.fc=th.nn.Linear((out_feats+hid_feats)*2,2)
 
-    def forward(self, data):
+    def forward(self, data, return_logits=False):
         TD_x = self.TDrumorGCN(data)
         BU_x = self.BUrumorGCN(data)
         x = th.cat((BU_x,TD_x), 1)
-        x=self.fc(x)
-        x = F.log_softmax(x, dim=1)
+        logits = self.fc(x)
+        if return_logits:
+            return logits
+        x = F.log_softmax(logits, dim=1)
         return x
 
-def train_GCN(treeDic, x_test, x_train,TDdroprate,BUdroprate,lr, weight_decay,patience,n_epochs,batchsize,dataname,iter):
+
+def export_test_logits(model, data_loader, eid_list, output_path):
+    model.eval()
+    all_logits, all_labels, all_preds = [], [], []
+    with th.no_grad():
+        for batch_data in data_loader:
+            batch_data.to(device)
+            logits = model(batch_data, return_logits=True)
+            preds = logits.argmax(dim=1)
+            all_logits.append(logits.cpu())
+            all_labels.append(batch_data.y.cpu())
+            all_preds.append(preds.cpu())
+
+    logits_tensor = th.cat(all_logits, dim=0)
+    labels_tensor = th.cat(all_labels, dim=0)
+    preds_tensor = th.cat(all_preds, dim=0)
+
+    if len(eid_list) != logits_tensor.size(0):
+        raise ValueError("Mismatch between eid count and exported logits count.")
+
+    export_df = pd.DataFrame({
+        "eid": eid_list,
+        "label": labels_tensor.numpy(),
+        "pred": preds_tensor.numpy(),
+    })
+    for i in range(logits_tensor.size(1)):
+        export_df[f"logit_{i}"] = logits_tensor[:, i].numpy()
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    export_df.to_csv(output_path, index=False, encoding="utf-8-sig")
+    print(f"[INFO] saved test logits to: {output_path}")
+
+def train_GCN(treeDic, x_test, x_train,TDdroprate,BUdroprate,lr, weight_decay,patience,n_epochs,batchsize,dataname,iter, fold_name, train_subset_ratio=1.0, train_subset_size=0, eval_subset_ratio=1.0, eval_subset_size=0, label_map=None, seed=42):
+    if label_map is not None:
+        sampled_train_ids = sample_ids_by_label(
+            x_train,
+            label_map,
+            subset_ratio=train_subset_ratio,
+            subset_size=train_subset_size,
+            seed=seed + iter + int(fold_name),
+        )
+        sampled_test_ids = sample_ids_by_label(
+            x_test,
+            label_map,
+            subset_ratio=eval_subset_ratio,
+            subset_size=eval_subset_size,
+            seed=seed + 1000 + iter + int(fold_name),
+        )
+    else:
+        sampled_train_ids = list(x_train)
+        sampled_test_ids = list(x_test)
+
+    print(f"[INFO] fold={fold_name} train ids: original={len(x_train)} sampled={len(sampled_train_ids)}")
+    print(f"[INFO] fold={fold_name} eval ids: original={len(x_test)} sampled={len(sampled_test_ids)}")
     model = Net(5000,64,64).to(device)
     BU_params=list(map(id,model.BUrumorGCN.conv1.parameters()))
     BU_params += list(map(id, model.BUrumorGCN.conv2.parameters()))
@@ -101,12 +198,14 @@ def train_GCN(treeDic, x_test, x_train,TDdroprate,BUdroprate,lr, weight_decay,pa
     model.train()
     train_losses,val_losses,train_accs,val_accs = [],[],[],[]
     early_stopping = EarlyStopping(patience=patience, verbose=True)
+    testdata_list = None
+    test_loader = None
     for epoch in range(n_epochs):
-        traindata_list, testdata_list = loadBiData(dataname, treeDic, x_train, x_test, TDdroprate,BUdroprate)
+        traindata_list, testdata_list = loadBiData(dataname, treeDic, sampled_train_ids, sampled_test_ids, TDdroprate,BUdroprate)
         train_loader = DataLoader(traindata_list, batch_size=batchsize,
-                                  shuffle=False, num_workers=10)
+                                  shuffle=False, num_workers=0)
         test_loader = DataLoader(testdata_list, batch_size=batchsize,
-                                 shuffle=True, num_workers=10)
+                                 shuffle=False, num_workers=0)
         avg_loss,avg_acc = [],[]
         batch_idx = 0
         tqdm_train_loader = tqdm(train_loader)
@@ -188,89 +287,152 @@ def train_GCN(treeDic, x_test, x_train,TDdroprate,BUdroprate,lr, weight_decay,pa
             F1 = early_stopping.F1
             F2 = early_stopping.F2
             break
+
+    checkpoint_path = 'BiGCNweibo.m'
+    if os.path.exists(checkpoint_path):
+        model.load_state_dict(th.load(checkpoint_path, map_location=device))
+    export_path = os.path.join(cwd, "router_outputs", "weibo_bigcn", f"iter_{iter}_fold_{fold_name}_test_logits.csv")
+    export_test_logits(model, test_loader, list(testdata_list.fold_x), export_path)
     return train_losses, val_losses, train_accs, val_accs, accs, acc1, pre1, rec1, F1, acc2, pre2, rec2, F2
 
 
-lr=0.0005
-weight_decay=1e-4
-patience=10
-n_epochs=200
-batchsize=16
-tddroprate=0
-budroprate=0
-datasetname="Weibo"
-iterations=int(sys.argv[1])
-model="BiGCN"
-device = th.device('cuda:1' if th.cuda.is_available() else 'cpu')
-test_accs,ACC1,ACC2,PRE1,PRE2,REC1,REC2,F1,F2 = [],[],[],[],[],[],[],[],[]
-for iter in range(iterations):
-    fold0_x_test, fold0_x_train,\
-    fold1_x_test, fold1_x_train, \
-    fold2_x_test, fold2_x_train,  \
-    fold3_x_test, fold3_x_train,  \
-    fold4_x_test, fold4_x_train = load5foldData(datasetname)
-    treeDic=loadTree(datasetname)
-    train_losses, val_losses, train_accs, val_accs, accs_0, acc1_0, pre1_0, rec1_0, F1_0, acc2_0, pre2_0, rec2_0, F2_0 = train_GCN(treeDic,
-                                                                                               fold0_x_test,
-                                                                                               fold0_x_train,
-                                                                                               tddroprate,budroprate,
-                                                                                               lr, weight_decay,
-                                                                                               patience,
-                                                                                               n_epochs,
-                                                                                               batchsize,
-                                                                                               datasetname,
-                                                                                               iter)
-    train_losses, val_losses, train_accs, val_accs,accs_1, acc1_1, pre1_1, rec1_1, F1_1, acc2_1, pre2_1, rec2_1, F2_1 = train_GCN(treeDic,
-                                                                                               fold1_x_test,
-                                                                                               fold1_x_train,
-                                                                                               tddroprate,budroprate, lr,
-                                                                                               weight_decay,
-                                                                                               patience,
-                                                                                               n_epochs,
-                                                                                               batchsize,
-                                                                                               datasetname,
-                                                                                               iter)
-    train_losses, val_losses, train_accs, val_accs, accs_2, acc1_2, pre1_2, rec1_2, F1_2, acc2_2, pre2_2, rec2_2, F2_2 = train_GCN(treeDic,
-                                                                                               fold2_x_test,
-                                                                                               fold2_x_train,
-                                                                                               tddroprate,budroprate, lr,
-                                                                                               weight_decay,
-                                                                                               patience,
-                                                                                               n_epochs,
-                                                                                               batchsize,
-                                                                                               datasetname,
-                                                                                               iter)
-    train_losses, val_losses, train_accs, val_accs, accs_3, acc1_3, pre1_3, rec1_3, F1_3, acc2_3, pre2_3, rec2_3, F2_3 = train_GCN(treeDic,
-                                                                                               fold3_x_test,
-                                                                                               fold3_x_train,
-                                                                                               tddroprate,budroprate, lr,
-                                                                                               weight_decay,
-                                                                                               patience,
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("iterations", type=int, nargs="?", default=1)
+    parser.add_argument("--train_subset_ratio", type=float, default=1.0,
+                        help="fraction of each fold's training ids to use, e.g. 0.1")
+    parser.add_argument("--train_subset_size", type=int, default=0,
+                        help="approximate total number of training ids per fold to use")
+    parser.add_argument("--eval_subset_ratio", type=float, default=1.0,
+                        help="fraction of each fold's eval ids to use during per-epoch validation/export")
+    parser.add_argument("--eval_subset_size", type=int, default=0,
+                        help="approximate total number of eval ids per fold to use during per-epoch validation/export")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    lr=0.0005
+    weight_decay=1e-4
+    patience=10
+    n_epochs=200
+    batchsize=16
+    tddroprate=0
+    budroprate=0
+    datasetname="Weibo"
+    iterations=args.iterations
+    label_map = load_weibo_labels()
+
+    test_accs,ACC1,ACC2,PRE1,PRE2,REC1,REC2,F1,F2 = [],[],[],[],[],[],[],[],[]
+    for iter in range(iterations):
+        fold0_x_test, fold0_x_train,\
+        fold1_x_test, fold1_x_train, \
+        fold2_x_test, fold2_x_train,  \
+        fold3_x_test, fold3_x_train,  \
+        fold4_x_test, fold4_x_train = load5foldData(datasetname)
+        treeDic=loadTree(datasetname)
+        train_losses, val_losses, train_accs, val_accs, accs_0, acc1_0, pre1_0, rec1_0, F1_0, acc2_0, pre2_0, rec2_0, F2_0 = train_GCN(treeDic,
+                                                                                                   fold0_x_test,
+                                                                                                   fold0_x_train,
+                                                                                                   tddroprate,budroprate,
+                                                                                                   lr, weight_decay,
+                                                                                                   patience,
                                                                                                    n_epochs,
                                                                                                    batchsize,
                                                                                                    datasetname,
-                                                                                                   iter)
-    train_losses, val_losses, train_accs, val_accs, accs_4, acc1_4, pre1_4, rec1_4, F1_4, acc2_4, pre2_4, rec2_4, F2_4 = train_GCN(treeDic,
-                                                                                               fold4_x_test,
-                                                                                               fold4_x_train,
-                                                                                               tddroprate,budroprate, lr,
-                                                                                               weight_decay,
-                                                                                               patience,
-                                                                                               n_epochs,
-                                                                                               batchsize,
-                                                                                               datasetname,
-                                                                                               iter)
-    test_accs.append((accs_0+accs_1+accs_2+accs_3+accs_4)/5)
-    ACC1.append((acc1_0 + acc1_1 + acc1_2 + acc1_3 + acc1_4) / 5)
-    ACC2.append((acc2_0 + acc2_1 +acc2_2 + acc2_3 +acc2_4) / 5)
-    PRE1.append((pre1_0 + pre1_1 + pre1_2 + pre1_3 + pre1_4) / 5)
-    PRE2.append((pre2_0 + pre2_1 + pre2_2 + pre2_3 + pre2_4) / 5)
-    REC1.append((rec1_0 + rec1_1 + rec1_2 + rec1_3 + rec1_4) / 5)
-    REC2.append((rec2_0 + rec2_1 + rec2_2 + rec2_3 + rec2_4) / 5)
-    F1.append((F1_0+F1_1+F1_2+F1_3+F1_4)/5)
-    F2.append((F2_0 + F2_1 + F2_2 + F2_3 + F2_4) / 5)
-print("weibo:|Total_Test_ Accuracy: {:.4f}|acc1: {:.4f}|acc2: {:.4f}|pre1: {:.4f}|pre2: {:.4f}"
-                  "|rec1: {:.4f}|rec2: {:.4f}|F1: {:.4f}|F2: {:.4f}".format(sum(test_accs) / iterations, sum(ACC1) / iterations,
-                                                                            sum(ACC2) / iterations, sum(PRE1) / iterations, sum(PRE2) /iterations,
-                                                                            sum(REC1) / iterations, sum(REC2) / iterations, sum(F1) / iterations, sum(F2) / iterations))
+                                                                                                   iter,
+                                                                                                   "0",
+                                                                                                   args.train_subset_ratio,
+                                                                                                   args.train_subset_size,
+                                                                                                   args.eval_subset_ratio,
+                                                                                                   args.eval_subset_size,
+                                                                                                   label_map,
+                                                                                                   args.seed)
+        train_losses, val_losses, train_accs, val_accs,accs_1, acc1_1, pre1_1, rec1_1, F1_1, acc2_1, pre2_1, rec2_1, F2_1 = train_GCN(treeDic,
+                                                                                                   fold1_x_test,
+                                                                                                   fold1_x_train,
+                                                                                                   tddroprate,budroprate, lr,
+                                                                                                   weight_decay,
+                                                                                                   patience,
+                                                                                                   n_epochs,
+                                                                                                   batchsize,
+                                                                                                   datasetname,
+                                                                                                   iter,
+                                                                                                   "1",
+                                                                                                   args.train_subset_ratio,
+                                                                                                   args.train_subset_size,
+                                                                                                   args.eval_subset_ratio,
+                                                                                                   args.eval_subset_size,
+                                                                                                   label_map,
+                                                                                                   args.seed)
+        train_losses, val_losses, train_accs, val_accs, accs_2, acc1_2, pre1_2, rec1_2, F1_2, acc2_2, pre2_2, rec2_2, F2_2 = train_GCN(treeDic,
+                                                                                                   fold2_x_test,
+                                                                                                   fold2_x_train,
+                                                                                                   tddroprate,budroprate, lr,
+                                                                                                   weight_decay,
+                                                                                                   patience,
+                                                                                                   n_epochs,
+                                                                                                   batchsize,
+                                                                                                   datasetname,
+                                                                                                   iter,
+                                                                                                   "2",
+                                                                                                   args.train_subset_ratio,
+                                                                                                   args.train_subset_size,
+                                                                                                   args.eval_subset_ratio,
+                                                                                                   args.eval_subset_size,
+                                                                                                   label_map,
+                                                                                                   args.seed)
+        train_losses, val_losses, train_accs, val_accs, accs_3, acc1_3, pre1_3, rec1_3, F1_3, acc2_3, pre2_3, rec2_3, F2_3 = train_GCN(treeDic,
+                                                                                                   fold3_x_test,
+                                                                                                   fold3_x_train,
+                                                                                                   tddroprate,budroprate, lr,
+                                                                                                   weight_decay,
+                                                                                                   patience,
+                                                                                                   n_epochs,
+                                                                                                   batchsize,
+                                                                                                   datasetname,
+                                                                                                   iter,
+                                                                                                   "3",
+                                                                                                   args.train_subset_ratio,
+                                                                                                   args.train_subset_size,
+                                                                                                   args.eval_subset_ratio,
+                                                                                                   args.eval_subset_size,
+                                                                                                   label_map,
+                                                                                                   args.seed)
+        train_losses, val_losses, train_accs, val_accs, accs_4, acc1_4, pre1_4, rec1_4, F1_4, acc2_4, pre2_4, rec2_4, F2_4 = train_GCN(treeDic,
+                                                                                                   fold4_x_test,
+                                                                                                   fold4_x_train,
+                                                                                                   tddroprate,budroprate, lr,
+                                                                                                   weight_decay,
+                                                                                                   patience,
+                                                                                                   n_epochs,
+                                                                                                   batchsize,
+                                                                                                   datasetname,
+                                                                                                   iter,
+                                                                                                   "4",
+                                                                                                   args.train_subset_ratio,
+                                                                                                   args.train_subset_size,
+                                                                                                   args.eval_subset_ratio,
+                                                                                                   args.eval_subset_size,
+                                                                                                   label_map,
+                                                                                                   args.seed)
+        test_accs.append((accs_0+accs_1+accs_2+accs_3+accs_4)/5)
+        ACC1.append((acc1_0 + acc1_1 + acc1_2 + acc1_3 + acc1_4) / 5)
+        ACC2.append((acc2_0 + acc2_1 +acc2_2 + acc2_3 +acc2_4) / 5)
+        PRE1.append((pre1_0 + pre1_1 + pre1_2 + pre1_3 + pre1_4) / 5)
+        PRE2.append((pre2_0 + pre2_1 + pre2_2 + pre2_3 + pre2_4) / 5)
+        REC1.append((rec1_0 + rec1_1 + rec1_2 + rec1_3 + rec1_4) / 5)
+        REC2.append((rec2_0 + rec2_1 + rec2_2 + rec2_3 + rec2_4) / 5)
+        F1.append((F1_0+F1_1+F1_2+F1_3+F1_4)/5)
+        F2.append((F2_0 + F2_1 + F2_2 + F2_3 + F2_4) / 5)
+    print("weibo:|Total_Test_ Accuracy: {:.4f}|acc1: {:.4f}|acc2: {:.4f}|pre1: {:.4f}|pre2: {:.4f}"
+                      "|rec1: {:.4f}|rec2: {:.4f}|F1: {:.4f}|F2: {:.4f}".format(sum(test_accs) / iterations, sum(ACC1) / iterations,
+                                                                                sum(ACC2) / iterations, sum(PRE1) / iterations, sum(PRE2) /iterations,
+                                                                                sum(REC1) / iterations, sum(REC2) / iterations, sum(F1) / iterations, sum(F2) / iterations))
+
+
+model="BiGCN"
+device = th.device('cuda' if th.cuda.is_available() else 'cpu')
+
+
+if __name__ == "__main__":
+    main()
 

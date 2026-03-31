@@ -1,0 +1,13 @@
+# Server-friendly requirements for Linux / rented GPU machines.
+# This file intentionally excludes the PyTorch / PyG CUDA stack.
+# Install these packages first, then install torch / torch-geometric
+# and matching extension packages according to the server CUDA version.
+
+numpy==2.2.6
+pandas==2.3.3
+matplotlib==3.10.8
+tqdm==4.67.1
+joblib==1.5.3
+scikit-learn==1.7.2
+datasets==4.4.2
+transformers==4.57.3

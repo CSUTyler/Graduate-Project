@@ -1,7 +1,19 @@
-torch_scatter==1.4.0
-torch_sparse==0.4.3
-torch_cluster==1.4.5
-torch_geometric==1.3.2
-tqdm==4.40.0
-joblib==0.14.1
+# Locked to the currently used `graduate_new` environment.
+# Note: torch / PyG packages below are CUDA-specific (`cu129`).
+# If the target server uses a different CUDA build, these four lines
+# may need to be adjusted together.
+
+numpy==2.2.6
+pandas==2.3.3
+matplotlib==3.10.8
+tqdm==4.67.1
+joblib==1.5.3
+scikit-learn==1.7.2
+datasets==4.4.2
+transformers==4.57.3
+torch==2.8.0+cu129
+torch-geometric==2.7.0
+torch_scatter==2.1.2+pt28cu129
+torch_sparse==0.6.18+pt28cu129
+torch_cluster==1.6.3+pt28cu129
 

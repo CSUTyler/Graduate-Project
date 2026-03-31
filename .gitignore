@@ -1,0 +1,53 @@
+# Local IDE / OS / Python cache
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.DS_Store
+
+# Local environments
+.venv/
+venv/
+env/
+
+# Large checkpoints / generated model files
+BiGCNweibo.m
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# Experiment outputs
+bert_event_out_5fold/
+compare_out/
+compare_out_07_03/
+router_out/
+router_outputs/
+stage_eval_small/
+stage_router_out/
+stage_router_5fold_out/
+stage_scale_sweep/
+
+# Ignore non-Weibo model code
+model/Twitter/
+
+# Ignore generated / derived Weibo graph data
+data/Weibograph/
+data/WeiboStage/
+data/WeiboStageRatio/
+data/WeiboStageViz/
+data/WeiboStageRatioViz/
+
+# Keep raw Weibo source data only
+!data/Weibo/
+!data/Weibo/weibo_id_label.txt
+!data/Weibo/event.txt
+!data/Weibo/events.txt
+data/Weibo/weibotree.txt
+data/Weibo/weibotree.txt.zip
+data/Weibo/posts/
+
+# Optional: ignore unrelated loose files
+model/Weibo/test.py

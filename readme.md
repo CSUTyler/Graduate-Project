@@ -1,66 +1,219 @@
-# Paper of the source codes released:  
-Tian Bian, Xi Xiao, Tingyang Xu, Peilin Zhao, Wenbing Huang, Yu Rong, Junzhou Huang. Rumor Detectionon Social Media with Bi-Directional Graph Convolutional Networks. AAAI 2020.
+# Graduate Project: Stage-Aware Rumor Detection on Weibo
 
-# Datasets:  
-The datasets used in the experiments were based on the three publicly available Weibo and Twitter datasets released by Ma et al. (2016) and Ma et al. (2017):
+This repository started from the public BiGCN rumor detection codebase and has been extended into a stage-aware rumor detection project for Weibo.
 
-Jing Ma, Wei Gao, Prasenjit Mitra, Sejeong Kwon, Bernard J Jansen, Kam-Fai Wong, and Meeyoung Cha. Detecting rumors from microblogs with recurrent neural networks. In Proceedings of IJCAI 2016.
+The current codebase is centered on three experiment lines:
 
-Jing Ma, Wei Gao, Kam-Fai Wong. Detect Rumors in Microblog Posts Using Propagation Structure via Kernel Learning. ACL 2017.
+1. Original BiGCN rumor detection baselines on Weibo / Twitter
+2. BERT-based text classification on Weibo with 5-fold export of test logits
+3. Stage-aware multi-expert routing on Weibo, where events are split into early / mid / late propagation stages and predictions from BERT and BiGCN are fused by a router
 
-In the 'data' folder we provide the pre-processed data files used for our experiments. The raw datasets can be respectively downloaded from https://www.dropbox.com/s/46r50ctrfa0ur1o/rumdect.zip?dl=0. and https://www.dropbox.com/s/7ewzdrbelpmrnxu/rumdetect2017.zip?dl=0.
+## What This Project Does
 
-The Weibo datafile 'weibotree.txt' is in a tab-sepreted column format, where each row corresponds to a weibo. Consecutive columns correspond to the following pieces of information:  
-1: root-id -- an unique identifier describing the tree (weiboid of the root);  
-2: index-of-parent-weibo -- an index number of the parent weibo for the current weibo;  
-3: index-of-the-current-weibo -- an index number of the current weibo;  
-4: list-of-index-and-counts -- the rest of the line contains space separated index-count pairs, where a index-count pair is in format of "index:count", E.g., "index1:count1 index2:count2" (extracted from the "text" field in the json format from Weibo raw datasets)  
+For a Weibo rumor event, the project studies whether different propagation stages need different experts.
 
-For a detailed description of Twitter datafile 'data.TD_RvNN.vol_5000.txt' can be seen at [RvNN](https://github.com/majingCUHK/Rumor_RvNN).
+- `BERT` models the visible post text in an event
+- `BiGCN` models the propagation graph structure
+- `stage_router` learns how to combine the two experts using their logits plus stage information
 
-# Dependencies:  
-python==3.5.2  
-numpy==1.18.1  
-torch==1.4.0  
-torch_scatter==1.4.0  
-torch_sparse==0.4.3  
-torch_cluster==1.4.5  
-torch_geometric==1.3.2  
-tqdm==4.40.0  
-joblib==0.14.1  
+The main research workflow is:
 
-Make sure that cuda/bin, cuda/include and cuda/lib64 are in your $PATH, $CPATH and $LD_LIBRARY_PATH respectively before the installation, e.g.:
+1. Build stage-specific data for `early`, `mid`, and `late`
+2. Train a BERT expert and a BiGCN expert for each stage
+3. Collect expert logits on router-train and test sets
+4. Compare:
+- `bert`
+- `bigcn`
+- `fixed_weight`
+- `stage_router`
+5. Aggregate results over 5 folds
+
+## Repository Structure
+
+- `Process/buildWeiboStageData.py`
+  Builds stage-specific event files and graph files from full Weibo event data
+- `model/Weibo/Bert_5fold.py`
+  Runs 5-fold BERT training and exports test logits
+- `model/Weibo/BiGCN_Weibo.py`
+  Runs the original Weibo BiGCN pipeline and exports test logits
+- `model/Weibo/train_router.py`
+  Trains a router on exported BERT / BiGCN logits
+- `model/Weibo/train_stage_aware_router.py`
+  Main single-fold stage-aware router experiment
+- `model/Weibo/run_stage_router_5fold.py`
+  Runs 5-fold stage-aware router experiments and aggregates outputs
+- `model/Weibo/evaluate_stages_small.py`
+  Quick small-scale stage evaluation for BERT and BiGCN
+- `model/Weibo/compare_predictions.py`
+  Compares aligned predictions from different methods and exports plots / summaries
+
+## Datasets
+
+This project uses the public rumor detection datasets released by Ma et al. for Weibo / Twitter, and locally derived stage-specific Weibo data.
+
+Key files in this repository include:
+
+- `data/Weibo/weibo_id_label.txt`
+- `data/Weibo/weibotree.txt`
+- `data/Weibo/posts/Weibo/*.json`
+- `data/WeiboStage/events/*.txt`
+- `data/WeiboStage/graphs/*/*.npz`
+- `data/WeiboStageRatio/events/*.txt`
+- `data/WeiboStageRatio/graphs/*/*.npz`
+
+## Current Dependencies
+
+The original upstream README listed very old versions such as `python==3.5.2` and `torch==1.4.0`. That is no longer the environment this repository targets.
+
+The current codebase uses these libraries:
+
+- `numpy`
+- `pandas`
+- `matplotlib`
+- `tqdm`
+- `joblib`
+- `scikit-learn`
+- `datasets`
+- `transformers`
+- `torch`
+- `torch-geometric`
+- `torch_scatter`
+- `torch_sparse`
+- `torch_cluster`
+
+Install the general Python dependencies with:
+
+```bash
+pip install -r requirements.txt
 ```
-$ echo $PATH
->>> /usr/local/cuda/bin:...
 
-$ echo $CPATH
->>> /usr/local/cuda/include:...
-```
-and
-```
-$ echo $LD_LIBRARY_PATH
->>> /usr/local/cuda/lib64
-```
-on Linux or
-```
-$ echo $DYLD_LIBRARY_PATH
->>> /usr/local/cuda/lib
-```
-on macOS. 
+Dependency files in this repository:
 
-# Reproduce the experimental results:  
-Run script 
-```
-$ sh main.sh
-```
-and choose "model/Weibo/BiGCN_Weibo.py" for BiGCN model on Weibo dataset or "model/Twitter/BiGCN_Twitter.py" on Twitter15/Twitter16 dataset.  
+- `requirements.txt`
+  Exact versions from the current local `graduate_new` environment, including the local CUDA-specific PyTorch / PyG stack
+- `requirements-server.txt`
+  Server-friendly base dependencies without CUDA-bound torch / PyG packages
 
-In "main.sh", two arguments need to be specified, representing the datasetname and iteration times respectively. E.g., 
-```
-python ./model/Twitter/BiGCN_Twitter.py Twitter15 100
-```
-will reproduce the average experimental results of 100 iterations of BiGCN model on Twitter15 dataset with 5-fold cross-validation.  
+## Important Installation Note for PyTorch Geometric
 
-If you find this code useful, please let us know and cite our paper.  
-If you have any question, please contact Tian at: bt18 at mails dot tsinghua dot edu dot cn.
+`torch`, `torch-geometric`, `torch_scatter`, `torch_sparse`, and `torch_cluster` are tightly coupled to your Python version, PyTorch version, CUDA version, and operating system.
+
+Because of that, the exact install command may differ between:
+
+- local Windows environment
+- Linux server
+- CPU-only environment
+- CUDA-enabled environment
+
+If `pip install -r requirements.txt` does not work directly, install the PyTorch and PyG stack in this order:
+
+1. Install a matching version of `torch`
+2. Install `torch-geometric`
+3. Install `torch_scatter`, `torch_sparse`, and `torch_cluster` versions compatible with that torch / CUDA combination
+
+For server deployment, it is recommended to build the environment against the target server directly instead of copying a local virtual environment folder.
+
+Recommended server setup:
+
+```bash
+pip install -r requirements-server.txt
+```
+
+Then install the matching GPU stack for that server:
+
+1. `torch`
+2. `torch-geometric`
+3. `torch_scatter`
+4. `torch_sparse`
+5. `torch_cluster`
+
+## Typical Workflows
+
+### 1. Build stage-specific Weibo data
+
+```bash
+python Process/buildWeiboStageData.py ^
+  --events_path data/Weibo/event.txt ^
+  --label_path data/Weibo/weibo_id_label.txt ^
+  --tree_path data/Weibo/weibotree.txt ^
+  --posts_dir data/Weibo/posts/Weibo ^
+  --output_dir data/WeiboStage
+```
+
+### 2. Export BERT 5-fold logits
+
+```bash
+python model/Weibo/Bert_5fold.py ^
+  --event_path data/Weibo/event.txt ^
+  --weibo_dir data/Weibo/posts/Weibo ^
+  --model_name bert-base-chinese ^
+  --out_dir bert_event_out_5fold
+```
+
+### 3. Export BiGCN logits
+
+```bash
+python model/Weibo/BiGCN_Weibo.py 1
+```
+
+This writes test logits to:
+
+- `router_outputs/weibo_bert/`
+- `router_outputs/weibo_bigcn/`
+
+### 4. Train a basic router on exported logits
+
+```bash
+python model/Weibo/train_router.py ^
+  --bert_logits "router_outputs/weibo_bert/*.csv" ^
+  --bigcn_logits "router_outputs/weibo_bigcn/*.csv" ^
+  --output_dir router_out
+```
+
+### 5. Run the stage-aware router experiment
+
+Single fold:
+
+```bash
+python model/Weibo/train_stage_aware_router.py ^
+  --posts_dir data/Weibo/posts/Weibo ^
+  --early_events data/WeiboStageRatio/events/early_events.txt ^
+  --mid_events data/WeiboStageRatio/events/mid_events.txt ^
+  --late_events data/Weibo/event.txt ^
+  --early_graph_dir data/WeiboStageRatio/graphs/early ^
+  --mid_graph_dir data/WeiboStageRatio/graphs/mid ^
+  --late_graph_dir data/Weibograph ^
+  --fold_index 0 ^
+  --output_dir stage_router_out
+```
+
+5-fold aggregation:
+
+```bash
+python model/Weibo/run_stage_router_5fold.py ^
+  --posts_dir data/Weibo/posts/Weibo ^
+  --early_events data/WeiboStageRatio/events/early_events.txt ^
+  --mid_events data/WeiboStageRatio/events/mid_events.txt ^
+  --late_events data/Weibo/event.txt ^
+  --early_graph_dir data/WeiboStageRatio/graphs/early ^
+  --mid_graph_dir data/WeiboStageRatio/graphs/mid ^
+  --late_graph_dir data/Weibograph ^
+  --output_dir stage_router_5fold_out
+```
+
+## Main Outputs
+
+Examples of important output files:
+
+- `router_out/metrics.json`
+- `stage_router_out/overall_comparison.csv`
+- `stage_router_out/stage_comparison.csv`
+- `stage_router_out/router_test_predictions.csv`
+- `stage_router_5fold_out/overall_5fold_summary.csv`
+- `stage_router_5fold_out/stage_5fold_summary.csv`
+
+## Notes
+
+- This repository now contains both legacy baseline code and newer stage-aware experimental code.
+- The current README reflects the actively used code paths in this project, not only the original upstream BiGCN release.
+- If you want a fully reproducible server setup, prefer exporting an environment specification or using Docker instead of relying on the old upstream dependency list.

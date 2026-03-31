@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import argparse
 import numpy as np
 from joblib import Parallel, delayed
 from tqdm import tqdm
@@ -76,7 +77,15 @@ def getfeature(x_word,x_index):
 
 
 def main():
-    treePath = os.path.join(cwd, 'data/Weibo/weibotree.txt')
+    parser = argparse.ArgumentParser(description="Build full Weibo propagation graphs into .npz files.")
+    parser.add_argument("--tree_path", type=str, default=os.path.join(cwd, "data", "Weibo", "weibotree.txt"))
+    parser.add_argument("--label_path", type=str, default=os.path.join(cwd, "data", "Weibo", "weibo_id_label.txt"))
+    parser.add_argument("--output_dir", type=str, default=os.path.join(cwd, "data", "Weibograph"))
+    parser.add_argument("--n_jobs", type=int, default=10)
+    parser.add_argument("--max_nodes", type=int, default=8000)
+    args = parser.parse_args()
+
+    treePath = args.tree_path
     print("reading Weibo tree")
     treeDic = {}
     for line in open(treePath):
@@ -87,7 +96,7 @@ def main():
         treeDic[eid][indexC] = {'parent': indexP, 'vec': Vec}
     print('tree no:', len(treeDic))
 
-    labelPath = os.path.join(cwd, "data/Weibo/weibo_id_label.txt")
+    labelPath = args.label_path
     print("loading weibo label:")
     event,y= [],[]
     l1 = l2 = 0
@@ -105,25 +114,30 @@ def main():
 
     print(len(labelDic),len(event),len(y))
     print(l1, l2)
-
+    os.makedirs(args.output_dir, exist_ok=True)
     def loadEid(event,id,y):
         if event is None:
             return None
         if len(event) < 2:
+            return None
+        n_nodes = len(event)
+        if n_nodes > args.max_nodes:
+            # 可选：记录一下，方便你统计过滤了多少
+            print(f"skip {id}: nodes={n_nodes}")
             return None
         if len(event)>1:
             x_word, x_index, tree, rootfeat, rootindex = constructMat(event)
             x_x = getfeature(x_word, x_index)
             rootfeat, tree, x_x, rootindex, y = np.array(rootfeat), np.array(tree), np.array(x_x), np.array(
                 rootindex), np.array(y)
-            np.savez(os.path.join(cwd,'data/Weibograph/'+id+'.npz'), x=x_x,root=rootfeat,edgeindex=tree,rootindex=rootindex,y=y)
+            np.savez(os.path.join(args.output_dir, id + '.npz'), x=x_x,root=rootfeat,edgeindex=tree,rootindex=rootindex,y=y)
             return None
         x_word, x_index, tree, rootfeat, rootindex = constructMat(event)
         x_x = getfeature(x_word, x_index)
         return rootfeat, tree, x_x, [rootindex]
 
     print("loading dataset", )
-    results = Parallel(n_jobs=30, backend='threading')(delayed(loadEid)(treeDic[eid] if eid in treeDic else None,eid,labelDic[eid]) for eid in tqdm(event))
+    results = Parallel(n_jobs=args.n_jobs, backend='threading')(delayed(loadEid)(treeDic[eid] if eid in treeDic else None,eid,labelDic[eid]) for eid in tqdm(event))
     return
 
 if __name__ == '__main__':

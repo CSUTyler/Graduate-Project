@@ -8,6 +8,10 @@ from torch_geometric.data import Data
 class GraphDataset(Dataset):
     def __init__(self, fold_x, treeDic,lower=2, upper=100000, droprate=0,
                  data_path=os.path.join('..','..', 'data', 'Weibograph')):
+        # NEW: normalize ids (handle lines like "eid 0" / "eid 1")
+        fold_x = [str(x).strip().split()[0] for x in fold_x]
+
+
         self.fold_x = list(filter(lambda id: id in treeDic and len(treeDic[id]) >= lower and len(treeDic[id]) <= upper, fold_x))
         self.treeDic = treeDic
         self.data_path = data_path
@@ -42,7 +46,20 @@ def collate_fn(data):
 class BiGraphDataset(Dataset):
     def __init__(self, fold_x, treeDic,lower=2, upper=100000, tddroprate=0,budroprate=0,
                  data_path=os.path.join('..','..', 'data', 'Weibograph')):
-        self.fold_x = list(filter(lambda id: id in treeDic and len(treeDic[id]) >= lower and len(treeDic[id]) <= upper, fold_x))
+        # self.fold_x = list(filter(lambda id: id in treeDic and len(treeDic[id]) >= lower and len(treeDic[id]) <= upper, fold_x))
+
+
+
+        # 1) 先做原有的 tree 规模过滤
+        candidates = [eid for eid in fold_x
+                      if eid in treeDic and lower <= len(treeDic[eid]) <= upper]
+
+        # 2) 再过滤：只保留已经成功生成 npz 的 eid（训练时不再缺文件）
+        # 注意：data_path 可能是相对路径，先转绝对路径更稳
+        data_dir = os.path.abspath(data_path)
+        self.fold_x = [eid for eid in candidates
+                       if os.path.exists(os.path.join(data_dir, f"{eid}.npz"))]
+
         self.treeDic = treeDic
         self.data_path = data_path
         self.tddroprate = tddroprate
